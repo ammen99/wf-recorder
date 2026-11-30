@@ -102,11 +102,15 @@ static void on_stream_process(void *data)
         struct spa_data *d = &b->buffer->datas[i];
         memcpy(pr->buf + pr->buf_size, d->data, d->chunk->size);
         pr->buf_size += d->chunk->size;
-        while (pr->buf_size >= pr->params.audio_frame_size) {
-            frame_writer->add_audio(pr->buf);
-            pr->buf_size -= pr->params.audio_frame_size;
+        size_t offset = 0;
+        while (pr->buf_size - offset >= pr->params.audio_frame_size) {
+            frame_writer->add_audio(pr->buf + offset);
+            offset += pr->params.audio_frame_size;
+        }
+        if (offset) {
+            pr->buf_size -= offset;
             if (pr->buf_size)
-                memmove(pr->buf, pr->buf + pr->params.audio_frame_size, pr->buf_size);
+                memmove(pr->buf, pr->buf + offset, pr->buf_size);
         }
     }
 
