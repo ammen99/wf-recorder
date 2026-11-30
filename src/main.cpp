@@ -632,10 +632,7 @@ static void write_loop(FrameWriterParams params)
     while(!exit_main_loop)
     {
         // wait for frame to become available
-        while(buffers.encode().ready_encode() != true && !exit_main_loop) {
-            std::this_thread::sleep_for(std::chrono::microseconds(1000));
-        }
-        if (exit_main_loop) {
+        if (!buffers.wait_for_encode(exit_main_loop)) {
             break;
         }
 
@@ -1386,8 +1383,8 @@ int main(int argc, char *argv[])
     while(!exit_main_loop)
     {
         // wait for a free buffer
-        while(buffers.capture().ready_capture() != true) {
-            std::this_thread::sleep_for(std::chrono::microseconds(500));
+        if (!buffers.wait_for_capture(exit_main_loop)) {
+            break;
         }
 
         buffer_copy_done = false;
@@ -1416,6 +1413,8 @@ int main(int argc, char *argv[])
         buffer.base_usec = timespec_to_usec(buffer.presented);
         buffers.next_capture();
     }
+
+    buffers.notify_all();
 
     if (writer_thread.joinable())
     {
