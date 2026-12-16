@@ -250,6 +250,22 @@ static std::string transpose_from_transform(int32_t transform)
     return "";
 }
 
+#if LIBAVFILTER_VERSION_INT >= AV_VERSION_INT(10, 6, 100)
+static bool is_jpeg_yuv_pix_fmt(AVPixelFormat fmt)
+{
+    switch (fmt) {
+    case AV_PIX_FMT_YUVJ420P:
+    case AV_PIX_FMT_YUVJ422P:
+    case AV_PIX_FMT_YUVJ444P:
+    case AV_PIX_FMT_YUVJ440P:
+    case AV_PIX_FMT_YUVJ411P:
+        return true;
+    default:
+        return false;
+    }
+}
+#endif
+
 void FrameWriter::init_video_filters(const AVCodec *codec)
 {
     if (params.transform != 0) {
@@ -273,7 +289,7 @@ void FrameWriter::init_video_filters(const AVCodec *codec)
     }
 
     this->videoFilterGraph = avfilter_graph_alloc();
-    av_opt_set(videoFilterGraph, "scale_sws_opts", "flags=fast_bilinear:src_range=1:dst_range=1", 0);
+    av_opt_set(videoFilterGraph, "scale_sws_opts", "flags=fast_bilinear", 0);
 
     const AVFilter* source = avfilter_get_by_name("buffer");
     const AVFilter* sink   = avfilter_get_by_name("buffersink");
@@ -308,6 +324,11 @@ void FrameWriter::init_video_filters(const AVCodec *codec)
         buffer_filter_config << ":frame_rate=" << params.buffrate;
     }
     buffer_filter_config << ":pixel_aspect=1/1";
+#if LIBAVFILTER_VERSION_INT >= AV_VERSION_INT(9, 16, 100)
+    if (!this->hw_device_context) {
+        buffer_filter_config << ":colorspace=gbr:range=pc";
+    }
+#endif
 
     this->videoFilterSourceCtx = avfilter_graph_alloc_filter(this->videoFilterGraph,
         source, "Source");
@@ -320,6 +341,12 @@ void FrameWriter::init_video_filters(const AVCodec *codec)
     memset(p, 0, sizeof(*p));
     p->format = AV_PIX_FMT_NONE;
     p->hw_frames_ctx = this->hw_frame_context_in;
+#if LIBAVFILTER_VERSION_INT >= AV_VERSION_INT(9, 16, 100)
+    if (!this->hw_device_context) {
+        p->color_space = AVCOL_SPC_RGB;
+        p->color_range = AVCOL_RANGE_JPEG;
+    }
+#endif
     int err = av_buffersrc_parameters_set(this->videoFilterSourceCtx, p);
     av_free(p);
     if (err < 0) {
@@ -344,24 +371,65 @@ void FrameWriter::init_video_filters(const AVCodec *codec)
     // by the video encoder. codevIndicate to our sink  pixel formats
     // are accepted by our codec.
     // pixel_formats used to be called pix_fmts and was renamed in 10.6.100
+    const AVPixelFormat dst_pix_fmt = handle_buffersink_pix_fmt(codec);
 #if LIBAVFILTER_VERSION_INT < AV_VERSION_INT(10, 6, 100)
     const AVPixelFormat picked_pix_fmt[] =
     {
-        handle_buffersink_pix_fmt(codec),
+        dst_pix_fmt,
         AV_PIX_FMT_NONE
     };
 
     err = av_opt_set_int_list(this->videoFilterSinkCtx, "pix_fmts",
         picked_pix_fmt, AV_PIX_FMT_NONE, AV_OPT_SEARCH_CHILDREN);
-#else
-    err = av_opt_set(this->videoFilterSinkCtx, "pixel_formats",
-        av_get_pix_fmt_name(handle_buffersink_pix_fmt(codec)), AV_OPT_SEARCH_CHILDREN);
-#endif
-
     if (err < 0) {
         std::cerr << "Failed to set pix_fmts: " << averr(err) << std::endl;;
         exit(-1);
     }
+#else
+    err = av_opt_set(this->videoFilterSinkCtx, "pixel_formats",
+        av_get_pix_fmt_name(dst_pix_fmt), AV_OPT_SEARCH_CHILDREN);
+    if (err < 0) {
+        std::cerr << "Failed to set pix_fmts: " << averr(err) << std::endl;;
+        exit(-1);
+    }
+
+    // Negotiate explicit BT.709 colorspace and matching color range for
+    // software YUV output so swscale and the encoder always agree.
+    const AVPixFmtDescriptor *dst_desc = av_pix_fmt_desc_get(dst_pix_fmt);
+    if (!this->hw_device_context && dst_desc &&
+        !(dst_desc->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_HWACCEL)) &&
+        dst_desc->nb_components >= 3)
+    {
+        const bool filter_overrides_colorspace =
+            params.video_filter.find("out_color_matrix") != std::string::npos ||
+            params.video_filter.find("colorspace") != std::string::npos ||
+            params.video_filter.find("setparams") != std::string::npos;
+        if (!filter_overrides_colorspace) {
+            const int out_csp = AVCOL_SPC_BT709;
+            err = av_opt_set_array(this->videoFilterSinkCtx, "colorspaces",
+                AV_OPT_SEARCH_CHILDREN, 0, 1, AV_OPT_TYPE_INT, &out_csp);
+            if (err < 0) {
+                std::cerr << "Failed to set colorspaces: " << averr(err) << std::endl;
+                exit(-1);
+            }
+        }
+
+        const bool filter_overrides_range =
+            params.video_filter.find("out_range") != std::string::npos ||
+            params.video_filter.find("range=") != std::string::npos ||
+            params.video_filter.find("setparams") != std::string::npos;
+        if (!filter_overrides_range) {
+            const int out_range = is_jpeg_yuv_pix_fmt(dst_pix_fmt) ?
+                AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+            err = av_opt_set_array(this->videoFilterSinkCtx, "colorranges",
+                AV_OPT_SEARCH_CHILDREN, 0, 1, AV_OPT_TYPE_INT, &out_range);
+            if (err < 0) {
+                std::cerr << "Failed to set colorranges: " << averr(err) << std::endl;
+                exit(-1);
+            }
+        }
+    }
+#endif
 
     err = avfilter_init_dict(this->videoFilterSinkCtx, NULL);
     if (err < 0) {
@@ -440,6 +508,20 @@ void FrameWriter::init_video_filters(const AVCodec *codec)
     this->videoCodecCtx->time_base = filter_output->time_base;
     this->videoCodecCtx->framerate = AVRational{1,0};
     this->videoCodecCtx->sample_aspect_ratio = filter_output->sample_aspect_ratio;
+#if LIBAVFILTER_VERSION_INT >= AV_VERSION_INT(9, 16, 100)
+    const AVColorSpace negotiated_csp = av_buffersink_get_colorspace(this->videoFilterSinkCtx);
+    const AVColorRange negotiated_range = av_buffersink_get_color_range(this->videoFilterSinkCtx);
+    if (negotiated_csp != AVCOL_SPC_UNSPECIFIED) {
+        this->videoCodecCtx->colorspace = negotiated_csp;
+    }
+    if (negotiated_range != AVCOL_RANGE_UNSPECIFIED) {
+        this->videoCodecCtx->color_range = negotiated_range;
+    }
+    if (negotiated_csp == AVCOL_SPC_BT709) {
+        this->videoCodecCtx->color_primaries = AVCOL_PRI_BT709;
+        this->videoCodecCtx->color_trc = AVCOL_TRC_BT709;
+    }
+#endif
 
     this->hw_frame_context = av_buffersink_get_hw_frames_ctx(
         this->videoFilterSinkCtx);
@@ -841,6 +923,8 @@ bool FrameWriter::add_frame(const uint8_t* pixels, int64_t usec, bool y_invert)
     frame->format = get_input_format();
     frame->width = params.width;
     frame->height = params.height;
+    frame->colorspace = AVCOL_SPC_RGB;
+    frame->color_range = AVCOL_RANGE_JPEG;
 
     return push_frame(frame, usec);
 }
