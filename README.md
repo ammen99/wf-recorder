@@ -16,6 +16,7 @@ The following distributions are known to have packages:
 | Fedora       | ```dnf install wf-recorder``` |
 | Gentoo       | Available in the official `::gentoo` repository |
 | NixOS / Nix  | Add `wf-recorder` to configuration or run any of: `nix-shell -p wf-recorder`, `nix shell nixpkgs#wfrecorder`, `nix run nixpkgs#wf-recorder` |
+| openSUSE     | ```zypper install wf-recorder``` |
 | Void         | ```xbps-install -S wf-recorder``` |
 
 ## From Source
@@ -25,6 +26,7 @@ The following distributions are known to have packages:
 | ------------ | --------------------- |
 | Ubuntu       | ```sudo apt install g++ meson libavutil-dev libavcodec-dev libavformat-dev libswscale-dev libpulse-dev``` |
 | Fedora       | ```sudo dnf install gcc-c++ meson wayland-devel wayland-protocols-devel ffmpeg-free-devel pulseaudio-libs-devel``` |
+| openSUSE     | ```sudo zypper install gcc-c++ meson wayland-devel wayland-protocols-devel libavcodec-devel libavdevice-devel libavfilter-devel libavformat-devel libavutil-devel libswresample-devel libgbm-devel libdrm-devel libpulse-devel``` |
 | Void         | ```sudo xbps-install -S meson ninja gcc pkg-config scdoc wayland-devel wayland-protocols wayland-devel libgbm-devel libdrm-devel ffmpeg6-devel x264-devel pulseaudio-devel pipewire-devel``` |
 
 ### Download & Build
