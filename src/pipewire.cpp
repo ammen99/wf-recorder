@@ -139,15 +139,22 @@ static void on_registry_global(void *data, uint32_t, uint32_t, const char *type,
         return;
 
     const char *name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
-    if (!name || strcmp(pr->params.audio_source, name) != 0)
+    const char *media_class = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
+    if (!name || !media_class)
         return;
 
-    const char *media_class = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
-    if (!media_class)
+    const bool is_sink = strcmp(media_class, "Audio/Sink") == 0;
+    const bool exact_match = strcmp(pr->params.audio_source, name) == 0;
+    /* "<sink>.monitor" is how PulseAudio names the monitor source of a sink.
+     * PipeWire has no such node, the sink itself has to be captured. */
+    const bool monitor_match = is_sink && !pr->source_found &&
+        pr->params.audio_source == std::string(name) + ".monitor";
+    if (!exact_match && !monitor_match)
         return;
 
     pr->source_found = true;
-    pr->source_is_sink = strcmp(media_class, "Audio/Sink") == 0;
+    pr->source_is_sink = is_sink;
+    pr->source_name = name;
 }
 
 static const struct pw_registry_events registry_events = {
@@ -177,7 +184,7 @@ void PipeWireReader::start()
                 std::cerr << "pipewire: source " << params.audio_source << " not found, using default" << std::endl;
             } else {
                 pw_properties_set(props, PW_KEY_STREAM_CAPTURE_SINK, source_is_sink ? "true" : "false");
-                pw_properties_set(props, PW_KEY_TARGET_OBJECT, params.audio_source);
+                pw_properties_set(props, PW_KEY_TARGET_OBJECT, source_name.c_str());
             }
             spa_hook_remove(&registry_listener);
             pw_proxy_destroy(reinterpret_cast<struct pw_proxy*>(registry));

@@ -23,6 +23,7 @@ public:
     int seq = 0;
     bool source_found = false;
     bool source_is_sink = false;
+    std::string source_name;
 
     uint8_t *buf = nullptr;
     size_t buf_size = 0;
