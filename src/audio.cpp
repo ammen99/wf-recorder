@@ -9,6 +9,18 @@
 #include "pipewire.hpp"
 #endif
 
+std::vector<std::string> AudioReader::available_backends()
+{
+    return {
+#ifdef HAVE_PULSE
+        "pulse",
+#endif
+#ifdef HAVE_PIPEWIRE
+        "pipewire",
+#endif
+    };
+}
+
 AudioReader *AudioReader::create(AudioReaderParams params)
 {
 #ifdef HAVE_PIPEWIRE

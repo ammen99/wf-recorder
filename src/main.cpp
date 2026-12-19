@@ -1,5 +1,6 @@
 #define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 199309L
+#include <algorithm>
 #include <iostream>
 #include <optional>
 
@@ -1243,6 +1244,22 @@ int main(int argc, char *argv[])
                 printf("Unsupported command line argument %s\n", optarg);
         }
     }
+
+#ifdef HAVE_AUDIO
+    if (params.enable_audio)
+    {
+        const auto backends = AudioReader::available_backends();
+        if (std::find(backends.begin(), backends.end(), audioParams.audio_backend) == backends.end())
+        {
+            std::cerr << "Audio backend \"" << audioParams.audio_backend
+                << "\" is not available in this build. Available backends:";
+            for (const auto& backend : backends)
+                std::cerr << " " << backend;
+            std::cerr << std::endl;
+            return EXIT_FAILURE;
+        }
+    }
+#endif
 
     if (!force_overwrite && !user_specified_overwrite(params.file))
     {
