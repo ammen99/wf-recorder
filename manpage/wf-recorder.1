@@ -14,6 +14,7 @@
 .Op Fl r, -framerate Ar framerate
 .Op Fl d, -device Ar encoding_device
 .Op Fl -no-dmabuf
+.Op Fl -no-transform
 .Op Fl D, -no-damage
 .Op Fl f, -file Ar filename.ext
 .Op Fl F Ar filter_string
@@ -96,6 +97,13 @@ data in software, before sending it to the GPU.
 By default, wf-recorder will try to use only GPU buffers and copies if using a GPU encoder.
 However, this can cause issues on some systems.
 In such cases, this option will disable the GPU copy and force a CPU one.
+.Pp
+.It Fl -no-transform
+Skip automatic rotation and flipping based on the output transform.
+Use this when the compositor already supplies frames in display orientation.
+Filters specified with
+.Fl F
+still apply.
 .Pp
 .It Fl D , -no-damage
 By default, wf-recorder will request a new frame from the compositor
