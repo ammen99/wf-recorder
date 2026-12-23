@@ -5,6 +5,7 @@ complete -c wf-recorder -s c -l codec              -d 'Specifies the codec of th
 complete -c wf-recorder -s r -l framerate          -d 'Changes framerate to constant framerate with a given value' --exclusive
 complete -c wf-recorder -s d -l device             -d 'Selects the device to use when encoding the video' --arguments '(find /dev/dri -type c)' --exclusive
 complete -c wf-recorder      -l no-dmabuf          -d 'Disables GPU buffer usage, forcing CPU copy to avoid potential issues.'
+complete -c wf-recorder      -l no-transform       -d 'Skips automatic rotation and flipping of captured frames.'
 complete -c wf-recorder -s D -l no-damage          -d 'Disables damage-based recording, capturing frames continuously for a constant refresh rate.'
 complete -c wf-recorder -s f                       -d 'Sets the output file name and format based on the given extension.' --require-parameter --force-files
 complete -c wf-recorder -s m -l muxer              -d 'Set the output format to a specific muxer' --arguments '(ffmpeg -hide_banner -muxers | grep "^  E" | cut -c 6- | cut -d " " -f 1 | tr "," "\n")' --exclusive

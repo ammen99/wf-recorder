@@ -923,6 +923,9 @@ Use Ctrl+C to stop.)");
                             using a GPU encoder. However, this can cause issues on some systems. In such
                             cases, this option will disable the GPU copy and force a CPU one.
 
+  --no-transform            Skip automatic rotation and flipping when the compositor already
+                            provides frames in the displayed orientation.
+
   -D, --no-damage           By default, wf-recorder will request a new frame from the compositor
                             only when the screen updates. This results in a much smaller output
                             file, which however has a variable refresh rate. When this option is
@@ -1098,6 +1101,7 @@ int main(int argc, char *argv[])
     constexpr const char* default_cmdline_output = "interactive";
     std::string cmdline_output = default_cmdline_output;
     bool force_no_dmabuf = false;
+    bool apply_output_transform = true;
     bool force_overwrite = false;
 
     struct option opts[] = {
@@ -1116,6 +1120,7 @@ int main(int argc, char *argv[])
         { "sample-format",     required_argument, NULL, 'X' },
         { "device",            required_argument, NULL, 'd' },
         { "no-dmabuf",         no_argument,       NULL, '&' },
+        { "no-transform",      no_argument,       NULL, '!' },
         { "filter",            required_argument, NULL, 'F' },
         { "log",               no_argument,       NULL, 'l' },
         { "audio",             optional_argument, NULL, 'a' },
@@ -1226,6 +1231,10 @@ int main(int argc, char *argv[])
 
             case '&':
                 force_no_dmabuf = true;
+                break;
+
+            case '!':
+                apply_output_transform = false;
                 break;
 
             case 'y':
@@ -1373,7 +1382,11 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    params.transform = chosen_output->transform;
+    // Screencopy does not say whether the compositor already transformed the frame.
+    if (apply_output_transform)
+    {
+        params.transform = chosen_output->transform;
+    }
 
     if (selected_region.is_selected())
     {
