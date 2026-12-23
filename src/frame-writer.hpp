@@ -95,6 +95,7 @@ class FrameWriter
     AVFilterContext* videoFilterSourceCtx = NULL;
     AVFilterContext* videoFilterSinkCtx = NULL;
     AVFilterGraph* videoFilterGraph = NULL;
+    int64_t last_video_usec = AV_NOPTS_VALUE;
 
     AVBufferRef *hw_device_context = NULL;
     AVBufferRef *hw_frame_context = NULL;
@@ -122,6 +123,7 @@ class FrameWriter
 #endif
     void finish_frame(AVCodecContext *enc_ctx, AVPacket& pkt);
     bool push_frame(AVFrame *frame, int64_t usec);
+    bool pull_frames(bool final_picture = false);
 
   public:
     FrameWriter(const FrameWriterParams& params);
