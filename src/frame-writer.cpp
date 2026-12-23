@@ -993,6 +993,10 @@ size_t FrameWriter::get_audio_buffer_size()
 
 void FrameWriter::add_audio(const void* buffer)
 {
+    // Draining already captured video must not extend the audio track.
+    if (exit_main_loop)
+        return;
+
     AVFrame *inputf = av_frame_alloc();
     inputf->sample_rate    = params.sample_rate;
     inputf->format         = AV_SAMPLE_FMT_FLT;
