@@ -822,13 +822,19 @@ bool FrameWriter::push_frame(AVFrame *frame, int64_t usec)
 
     // Push the RGB frame into the filtergraph */
     int err = av_buffersrc_add_frame_flags(videoFilterSourceCtx, frame, 0);
+    av_frame_free(&frame);
     if (err < 0) {
         std::cerr << "Error while feeding the filtergraph!" << std::endl;
         return false;
     }
 
-    // Pull filtered frames from the filtergraph
-    while (true) {
+    last_video_usec = usec;
+    return pull_frames();
+}
+
+bool FrameWriter::pull_frames(bool final_picture)
+{
+    do {
         AVFrame *filtered_frame = av_frame_alloc();
 
         if (!filtered_frame) {
@@ -836,18 +842,14 @@ bool FrameWriter::push_frame(AVFrame *frame, int64_t usec)
             return false;
         }
 
-        err = av_buffersink_get_frame(videoFilterSinkCtx, filtered_frame);
+        int err = av_buffersink_get_frame(videoFilterSinkCtx, filtered_frame);
         if (err == AVERROR(EAGAIN)) {
             // Not an error. No frame available.
             // Try again later.
             av_frame_free(&filtered_frame);
             break;
-        } else if (err == AVERROR_EOF) {
-            // There will be no more output frames on this sink.
-            // That could happen if a filter like 'trim' is used to
-            // stop after a given time.
-            return false;
         } else if (err < 0) {
+            // Includes EOF from a filter such as trim.
             av_frame_free(&filtered_frame);
             return false;
         }
@@ -862,9 +864,8 @@ bool FrameWriter::push_frame(AVFrame *frame, int64_t usec)
         encode(videoCodecCtx, filtered_frame, pkt);
         av_frame_free(&filtered_frame);
         av_packet_free(&pkt);
-    }
+    } while (!final_picture);
 
-    av_frame_free(&frame);
     return true;
 }
 
@@ -1065,6 +1066,18 @@ void FrameWriter::finish_frame(AVCodecContext *enc_ctx, AVPacket& pkt)
 
 FrameWriter::~FrameWriter()
 {
+    // Leave a full period after the last input for the fps filter. Rounding
+    // the period down can put EOF on the same tick as the pending picture.
+    const auto rate = av_buffersink_get_frame_rate(videoFilterSinkCtx);
+    if (params.framerate > 0 && last_video_usec != AV_NOPTS_VALUE &&
+        rate.num > 0 && rate.den > 0) {
+        const int64_t period = av_rescale_q_rnd(1, av_inv_q(rate), US_RATIONAL, AV_ROUND_UP);
+        // Ask only for the pending picture. Filters such as tpad can keep
+        // generating output indefinitely after the input closes.
+        if (av_buffersrc_close(videoFilterSourceCtx, last_video_usec + period, 0) >= 0)
+            pull_frames(true);
+    }
+
     // Writing the delayed frames:
     AVPacket *pkt = av_packet_alloc();
 
