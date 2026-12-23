@@ -198,6 +198,7 @@ struct wf_buffer : public buffer_pool_buf
 };
 
 std::atomic<bool> exit_main_loop{false};
+static std::atomic<bool> capture_finished{false};
 
 buffer_pool<wf_buffer, 16> buffers;
 
@@ -630,20 +631,22 @@ static void write_loop(FrameWriterParams params)
 
     std::optional<uint64_t> first_frame_ts;
 
-    while(!exit_main_loop)
+    while (!params.write_aborted_flag)
     {
-        // wait for frame to become available
-        while(buffers.encode().ready_encode() != true && !exit_main_loop) {
+        // A stop request can arrive during the last Wayland dispatch.
+        // Observe producer completion before checking for that last frame.
+        const bool finished = capture_finished;
+        if (!buffers.encode().ready_encode()) {
+            if (finished)
+                break;
             std::this_thread::sleep_for(std::chrono::microseconds(1000));
-        }
-        if (exit_main_loop) {
-            break;
+            continue;
         }
 
         auto& buffer = buffers.encode();
 
         frame_writer_pending_mutex.lock();
-        frame_writer_mutex.lock();
+        std::unique_lock<std::mutex> writer_lock(frame_writer_mutex);
         frame_writer_pending_mutex.unlock();
 
         if (!frame_writer)
@@ -657,7 +660,7 @@ static void write_loop(FrameWriterParams params)
             frame_writer = std::unique_ptr<FrameWriter> (new FrameWriter(params));
 
 #ifdef HAVE_AUDIO
-            if (params.enable_audio)
+            if (params.enable_audio && !exit_main_loop)
             {
                 audioParams.audio_frame_size = frame_writer->get_audio_buffer_size();
                 audioParams.sample_rate = params.sample_rate;
@@ -675,7 +678,7 @@ static void write_loop(FrameWriterParams params)
         if (first_frame_ts.has_value()) {
             sync_timestamp = buffer.base_usec - first_frame_ts.value();
 #ifdef HAVE_AUDIO
-        } else if (pr) {
+        } else if (pr && !exit_main_loop) {
             if (!pr->get_time_base() || pr->get_time_base() > buffer.base_usec) {
                 drop = true;
             } else {
@@ -684,6 +687,7 @@ static void write_loop(FrameWriterParams params)
             }
 #endif
         } else {
+            // A new audio clock cannot align pictures captured before stop.
             sync_timestamp = 0;
             first_frame_ts = buffer.base_usec;
         }
@@ -716,7 +720,7 @@ static void write_loop(FrameWriterParams params)
             do_cont = true;
         }
 
-        frame_writer_mutex.unlock();
+        writer_lock.unlock();
 
         if (!do_cont) {
             break;
@@ -725,6 +729,7 @@ static void write_loop(FrameWriterParams params)
         buffers.next_encode();
     }
 
+    exit_main_loop = true;
     std::lock_guard<std::mutex> lock(frame_writer_mutex);
     /* Free the AudioReader connection first. This way it'd flush any remaining
      * frames to the FrameWriter */
@@ -1085,7 +1090,9 @@ static void list_available_outputs()
 
 int main(int argc, char *argv[])
 {
-    FrameWriterParams params = FrameWriterParams(exit_main_loop);
+    // A failed output must stop the writer even when frames are still queued.
+    std::atomic<bool> write_aborted{false};
+    FrameWriterParams params(write_aborted);
     params.file = "recording." + std::string(DEFAULT_CONTAINER_FORMAT);
     params.codec = DEFAULT_CODEC;
     params.pix_fmt = DEFAULT_PIX_FMT;
@@ -1402,9 +1409,11 @@ int main(int argc, char *argv[])
     while(!exit_main_loop)
     {
         // wait for a free buffer
-        while(buffers.capture().ready_capture() != true) {
+        while (!buffers.capture().ready_capture() && !exit_main_loop) {
             std::this_thread::sleep_for(std::chrono::microseconds(500));
         }
+        if (exit_main_loop)
+            break;
 
         buffer_copy_done = false;
         request_next_frame();
@@ -1413,7 +1422,7 @@ int main(int argc, char *argv[])
             // This space is intentionally left blank
         }
 
-        if (exit_main_loop) {
+        if (!buffer_copy_done) {
             break;
         }
 
@@ -1433,6 +1442,8 @@ int main(int argc, char *argv[])
         buffers.next_capture();
     }
 
+    exit_main_loop = true;
+    capture_finished = true;
     if (writer_thread.joinable())
     {
         writer_thread.join();
