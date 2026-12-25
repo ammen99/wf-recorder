@@ -279,6 +279,179 @@ static std::string transpose_from_transform(int32_t transform)
     return "";
 }
 
+#if LIBAVFILTER_VERSION_INT >= AV_VERSION_INT(9, 16, 100)
+struct ExplicitColorProperties
+{
+    bool primaries_set = false;
+    AVColorPrimaries primaries = AVCOL_PRI_UNSPECIFIED;
+    bool trc_set = false;
+    AVColorTransferCharacteristic trc = AVCOL_TRC_UNSPECIFIED;
+};
+
+static void map_colorspace_all_option(int64_t all,
+    AVColorPrimaries &primaries, AVColorTransferCharacteristic &trc)
+{
+    switch (all) {
+    case 1: // bt470m
+        primaries = AVCOL_PRI_BT470M;
+        trc = AVCOL_TRC_GAMMA22;
+        break;
+    case 2: // bt470bg
+        primaries = AVCOL_PRI_BT470BG;
+        trc = AVCOL_TRC_GAMMA28;
+        break;
+    case 3: // bt601-6-525
+    case 6: // smpte170m
+        primaries = AVCOL_PRI_SMPTE170M;
+        trc = AVCOL_TRC_SMPTE170M;
+        break;
+    case 4: // bt601-6-625
+        primaries = AVCOL_PRI_BT470BG;
+        trc = AVCOL_TRC_SMPTE170M;
+        break;
+    case 5: // bt709
+        primaries = AVCOL_PRI_BT709;
+        trc = AVCOL_TRC_BT709;
+        break;
+    case 7: // smpte240m
+        primaries = AVCOL_PRI_SMPTE240M;
+        trc = AVCOL_TRC_SMPTE240M;
+        break;
+    case 8: // bt2020
+        primaries = AVCOL_PRI_BT2020;
+        trc = AVCOL_TRC_BT2020_10;
+        break;
+    default:
+        break;
+    }
+}
+
+// Walk upstream from buffersink along the main video chain to recover any
+// explicit color_primaries / color_trc configured by a filter in the graph
+// (AVFilterLink does not negotiate primaries or transfer characteristics).
+static ExplicitColorProperties resolve_filter_color_properties(
+    const AVFilterContext *sink, unsigned max_hops)
+{
+    ExplicitColorProperties props;
+    const AVFilterContext *ctx = sink;
+    for (unsigned hop = 0; hop <= max_hops && ctx && ctx->nb_inputs > 0 && ctx->inputs[0]; ++hop) {
+        ctx = ctx->inputs[0]->src;
+        if (!ctx || !ctx->filter || !ctx->filter->name) {
+            break;
+        }
+        if (!ctx->priv) {
+            continue;
+        }
+        const char *name = ctx->filter->name;
+        int64_t val = -1;
+
+        if (std::strcmp(name, "setparams") == 0 || std::strcmp(name, "libplacebo") == 0) {
+            if (!props.primaries_set &&
+                av_opt_get_int(ctx->priv, "color_primaries", 0, &val) == 0 && val >= 0) {
+                props.primaries_set = true;
+                props.primaries = static_cast<AVColorPrimaries>(val);
+            }
+            if (!props.trc_set &&
+                av_opt_get_int(ctx->priv, "color_trc", 0, &val) == 0 && val >= 0) {
+                props.trc_set = true;
+                props.trc = static_cast<AVColorTransferCharacteristic>(val);
+            }
+        } else if (std::strcmp(name, "zscale") == 0 || std::strcmp(name, "tonemap_opencl") == 0) {
+            if (!props.primaries_set &&
+                av_opt_get_int(ctx->priv, "primaries", 0, &val) == 0 && val >= 0) {
+                props.primaries_set = true;
+                props.primaries = static_cast<AVColorPrimaries>(val);
+            }
+            if (!props.trc_set &&
+                av_opt_get_int(ctx->priv, "transfer", 0, &val) == 0 && val >= 0) {
+                props.trc_set = true;
+                props.trc = static_cast<AVColorTransferCharacteristic>(val);
+            }
+        } else if (std::strcmp(name, "scale") == 0 || std::strcmp(name, "scale2ref") == 0) {
+            if (!props.primaries_set &&
+                av_opt_get_int(ctx->priv, "out_primaries", 0, &val) == 0 && val >= 0) {
+                props.primaries_set = true;
+                props.primaries = static_cast<AVColorPrimaries>(val);
+            }
+            if (!props.trc_set &&
+                av_opt_get_int(ctx->priv, "out_transfer", 0, &val) == 0 && val >= 0) {
+                props.trc_set = true;
+                props.trc = static_cast<AVColorTransferCharacteristic>(val);
+            }
+        } else if (std::strcmp(name, "colorspace") == 0) {
+            AVColorPrimaries all_pri = AVCOL_PRI_UNSPECIFIED;
+            AVColorTransferCharacteristic all_trc = AVCOL_TRC_UNSPECIFIED;
+            if (av_opt_get_int(ctx->priv, "all", 0, &val) == 0 && val > 0) {
+                map_colorspace_all_option(val, all_pri, all_trc);
+            }
+            if (!props.primaries_set) {
+                if (av_opt_get_int(ctx->priv, "primaries", 0, &val) == 0 &&
+                    val != AVCOL_PRI_UNSPECIFIED && val >= 0) {
+                    props.primaries_set = true;
+                    props.primaries = static_cast<AVColorPrimaries>(val);
+                } else if (all_pri != AVCOL_PRI_UNSPECIFIED) {
+                    props.primaries_set = true;
+                    props.primaries = all_pri;
+                }
+            }
+            if (!props.trc_set) {
+                if (av_opt_get_int(ctx->priv, "trc", 0, &val) == 0 &&
+                    val != AVCOL_TRC_UNSPECIFIED && val >= 0) {
+                    props.trc_set = true;
+                    props.trc = static_cast<AVColorTransferCharacteristic>(val);
+                } else if (all_trc != AVCOL_TRC_UNSPECIFIED) {
+                    props.trc_set = true;
+                    props.trc = all_trc;
+                }
+            }
+        } else if (std::strcmp(name, "iccgen") == 0) {
+            if (!props.primaries_set &&
+                av_opt_get_int(ctx->priv, "color_primaries", 0, &val) == 0 && val > 0) {
+                props.primaries_set = true;
+                props.primaries = static_cast<AVColorPrimaries>(val);
+            }
+            if (!props.trc_set &&
+                av_opt_get_int(ctx->priv, "color_trc", 0, &val) == 0 && val > 0) {
+                props.trc_set = true;
+                props.trc = static_cast<AVColorTransferCharacteristic>(val);
+            }
+        } else if (std::strcmp(name, "vpp_amf") == 0) {
+            if (!props.primaries_set &&
+                av_opt_get_int(ctx->priv, "out_primaries", 0, &val) == 0 && val > 0) {
+                props.primaries_set = true;
+                props.primaries = static_cast<AVColorPrimaries>(val);
+            }
+            if (!props.trc_set &&
+                av_opt_get_int(ctx->priv, "out_trc", 0, &val) == 0 && val > 0) {
+                props.trc_set = true;
+                props.trc = static_cast<AVColorTransferCharacteristic>(val);
+            }
+        }
+
+        if (props.primaries_set && props.trc_set) {
+            break;
+        }
+    }
+    return props;
+}
+#endif
+
+#if LIBAVFILTER_VERSION_INT >= AV_VERSION_INT(10, 6, 100)
+static bool is_jpeg_yuv_pix_fmt(AVPixelFormat fmt)
+{
+    switch (fmt) {
+    case AV_PIX_FMT_YUVJ420P:
+    case AV_PIX_FMT_YUVJ422P:
+    case AV_PIX_FMT_YUVJ444P:
+    case AV_PIX_FMT_YUVJ440P:
+    case AV_PIX_FMT_YUVJ411P:
+        return true;
+    default:
+        return false;
+    }
+}
+#endif
+
 void FrameWriter::init_video_filters(const AVCodec *codec)
 {
     if (params.transform != 0) {
@@ -300,9 +473,6 @@ void FrameWriter::init_video_filters(const AVCodec *codec)
             params.video_filter = "fps=" + std::to_string(params.framerate);
         }
     }
-
-    this->videoFilterGraph = avfilter_graph_alloc();
-    av_opt_set(videoFilterGraph, "scale_sws_opts", "flags=fast_bilinear:src_range=1:dst_range=1", 0);
 
     const AVFilter* source = avfilter_get_by_name("buffer");
     const AVFilter* sink   = avfilter_get_by_name("buffersink");
@@ -337,121 +507,198 @@ void FrameWriter::init_video_filters(const AVCodec *codec)
         buffer_filter_config << ":frame_rate=" << params.buffrate;
     }
     buffer_filter_config << ":pixel_aspect=1/1";
-
-    this->videoFilterSourceCtx = avfilter_graph_alloc_filter(this->videoFilterGraph,
-        source, "Source");
-    if (!this->videoFilterSourceCtx) {
-        std::cerr << "Cannot alloc video filter in." << std::endl;;
-        exit(-1);
+#if LIBAVFILTER_VERSION_INT >= AV_VERSION_INT(9, 16, 100)
+    if (!this->hw_device_context) {
+        buffer_filter_config << ":colorspace=gbr:range=pc";
     }
-
-    AVBufferSrcParameters *p = av_buffersrc_parameters_alloc();
-    memset(p, 0, sizeof(*p));
-    p->format = AV_PIX_FMT_NONE;
-    p->hw_frames_ctx = this->hw_frame_context_in;
-    int err = av_buffersrc_parameters_set(this->videoFilterSourceCtx, p);
-    av_free(p);
-    if (err < 0) {
-         std::cerr << "Cannot set hwcontext filter in: " << averr(err) << std::endl;;
-         exit(-1);
-    }
-
-    err = avfilter_init_str(this->videoFilterSourceCtx, buffer_filter_config.str().c_str());
-    if (err < 0) {
-         std::cerr << "Cannot init filter in: " << averr(err) << std::endl;;
-         exit(-1);
-    }
-
-    this->videoFilterSinkCtx = avfilter_graph_alloc_filter(this->videoFilterGraph,
-        sink, "Sink");
-    if (!this->videoFilterSinkCtx) {
-        std::cerr << "Cannot alloc video filter out." << std::endl;;
-        exit(-1);
-    }
-
-    // We also need to tell the sink which pixel formats are supported.
-    // by the video encoder. codevIndicate to our sink  pixel formats
-    // are accepted by our codec.
-    // pixel_formats used to be called pix_fmts and was renamed in 10.6.100
-#if LIBAVFILTER_VERSION_INT < AV_VERSION_INT(10, 6, 100)
-    const AVPixelFormat picked_pix_fmt[] =
-    {
-        handle_buffersink_pix_fmt(codec),
-        AV_PIX_FMT_NONE
-    };
-
-    err = av_opt_set_int_list(this->videoFilterSinkCtx, "pix_fmts",
-        picked_pix_fmt, AV_PIX_FMT_NONE, AV_OPT_SEARCH_CHILDREN);
-#else
-    err = av_opt_set(this->videoFilterSinkCtx, "pixel_formats",
-        av_get_pix_fmt_name(handle_buffersink_pix_fmt(codec)), AV_OPT_SEARCH_CHILDREN);
 #endif
-
-    if (err < 0) {
-        std::cerr << "Failed to set pix_fmts: " << averr(err) << std::endl;;
-        exit(-1);
-    }
-
-    err = avfilter_init_dict(this->videoFilterSinkCtx, NULL);
-    if (err < 0) {
-         std::cerr << "Cannot init filter out: " << averr(err) << std::endl;;
-         exit(-1);
-    }
-
-    // Create the connections to the filter graph
-    //
-    // The in/out swap is not a mistake:
-    //
-    //   ----------       -----------------------------      --------
-    //   | Source | ----> | in -> filter_graph -> out | ---> | Sink |
-    //   ----------       -----------------------------      --------
-    //
-    // The 'in' of filter_graph is the output of the Source buffer
-    // The 'out' of filter_graph is the input of the Sink buffer
-    //
-
-    AVFilterInOut *outputs = avfilter_inout_alloc();
-    outputs->name       = av_strdup("in");
-    outputs->filter_ctx = this->videoFilterSourceCtx;
-    outputs->pad_idx    = 0;
-    outputs->next       = NULL;
-
-    AVFilterInOut *inputs  = avfilter_inout_alloc();
-    inputs->name       = av_strdup("out");
-    inputs->filter_ctx = this->videoFilterSinkCtx;
-    inputs->pad_idx    = 0;
-    inputs->next       = NULL;
-
-    if (!outputs->name || !inputs->name) {
-        std::cerr << "Failed to parse allocate inout filter links" << std::endl;
-        exit(-1);
-    }
+    const std::string buffer_filter_str = buffer_filter_config.str();
+    const AVPixelFormat dst_pix_fmt = handle_buffersink_pix_fmt(codec);
 
     std::cerr << "Using video filter: " << params.video_filter << std::endl;
 
-    err = avfilter_graph_parse_ptr(this->videoFilterGraph,
-        params.video_filter.c_str(), &inputs, &outputs, NULL);
-    if (err < 0) {
-        std::cerr << "Failed to parse graph filter: " << averr(err) << std::endl;;
-        exit(-1) ;
-    }
+    auto configure_graph = [&](int out_csp, int out_range) {
+        if (this->videoFilterGraph) {
+            avfilter_graph_free(&this->videoFilterGraph);
+            this->videoFilterSourceCtx = NULL;
+            this->videoFilterSinkCtx = NULL;
+        }
 
-    // Filters that create HW frames ('hwupload', 'hwmap', ...) need
-    // AVBufferRef in their hw_device_ctx. Unfortunately, there is no
-    // simple API to do that for filters created by avfilter_graph_parse_ptr().
-    // The code below is inspired from ffmpeg_filter.c
-    if (this->hw_device_context) {
-        for (unsigned i=0; i< this->videoFilterGraph->nb_filters; i++) {
-            this->videoFilterGraph->filters[i]->hw_device_ctx =
-                av_buffer_ref(this->hw_device_context);
+        this->videoFilterGraph = avfilter_graph_alloc();
+        av_opt_set(videoFilterGraph, "scale_sws_opts", "flags=fast_bilinear", 0);
+
+        this->videoFilterSourceCtx = avfilter_graph_alloc_filter(this->videoFilterGraph,
+            source, "Source");
+        if (!this->videoFilterSourceCtx) {
+            std::cerr << "Cannot alloc video filter in." << std::endl;;
+            exit(-1);
+        }
+
+        AVBufferSrcParameters *p = av_buffersrc_parameters_alloc();
+        memset(p, 0, sizeof(*p));
+        p->format = AV_PIX_FMT_NONE;
+        p->hw_frames_ctx = this->hw_frame_context_in;
+#if LIBAVFILTER_VERSION_INT >= AV_VERSION_INT(9, 16, 100)
+        if (!this->hw_device_context) {
+            p->color_space = AVCOL_SPC_RGB;
+            p->color_range = AVCOL_RANGE_JPEG;
+        }
+#endif
+        int err = av_buffersrc_parameters_set(this->videoFilterSourceCtx, p);
+        av_free(p);
+        if (err < 0) {
+             std::cerr << "Cannot set hwcontext filter in: " << averr(err) << std::endl;;
+             exit(-1);
+        }
+
+        err = avfilter_init_str(this->videoFilterSourceCtx, buffer_filter_str.c_str());
+        if (err < 0) {
+             std::cerr << "Cannot init filter in: " << averr(err) << std::endl;;
+             exit(-1);
+        }
+
+        this->videoFilterSinkCtx = avfilter_graph_alloc_filter(this->videoFilterGraph,
+            sink, "Sink");
+        if (!this->videoFilterSinkCtx) {
+            std::cerr << "Cannot alloc video filter out." << std::endl;;
+            exit(-1);
+        }
+
+        // We also need to tell the sink which pixel formats are supported.
+        // by the video encoder. codevIndicate to our sink  pixel formats
+        // are accepted by our codec.
+        // pixel_formats used to be called pix_fmts and was renamed in 10.6.100
+#if LIBAVFILTER_VERSION_INT < AV_VERSION_INT(10, 6, 100)
+        (void)out_csp;
+        (void)out_range;
+        const AVPixelFormat picked_pix_fmt[] =
+        {
+            dst_pix_fmt,
+            AV_PIX_FMT_NONE
+        };
+
+        err = av_opt_set_int_list(this->videoFilterSinkCtx, "pix_fmts",
+            picked_pix_fmt, AV_PIX_FMT_NONE, AV_OPT_SEARCH_CHILDREN);
+        if (err < 0) {
+            std::cerr << "Failed to set pix_fmts: " << averr(err) << std::endl;;
+            exit(-1);
+        }
+#else
+        err = av_opt_set(this->videoFilterSinkCtx, "pixel_formats",
+            av_get_pix_fmt_name(dst_pix_fmt), AV_OPT_SEARCH_CHILDREN);
+        if (err < 0) {
+            std::cerr << "Failed to set pix_fmts: " << averr(err) << std::endl;;
+            exit(-1);
+        }
+
+        if (out_csp >= 0) {
+            err = av_opt_set_array(this->videoFilterSinkCtx, "colorspaces",
+                AV_OPT_SEARCH_CHILDREN, 0, 1, AV_OPT_TYPE_INT, &out_csp);
+            if (err < 0) {
+                std::cerr << "Failed to set colorspaces: " << averr(err) << std::endl;
+                exit(-1);
+            }
+        }
+        if (out_range >= 0) {
+            err = av_opt_set_array(this->videoFilterSinkCtx, "colorranges",
+                AV_OPT_SEARCH_CHILDREN, 0, 1, AV_OPT_TYPE_INT, &out_range);
+            if (err < 0) {
+                std::cerr << "Failed to set colorranges: " << averr(err) << std::endl;
+                exit(-1);
+            }
+        }
+#endif
+
+        err = avfilter_init_dict(this->videoFilterSinkCtx, NULL);
+        if (err < 0) {
+             std::cerr << "Cannot init filter out: " << averr(err) << std::endl;;
+             exit(-1);
+        }
+
+        // Create the connections to the filter graph
+        //
+        // The in/out swap is not a mistake:
+        //
+        //   ----------       -----------------------------      --------
+        //   | Source | ----> | in -> filter_graph -> out | ---> | Sink |
+        //   ----------       -----------------------------      --------
+        //
+        // The 'in' of filter_graph is the output of the Source buffer
+        // The 'out' of filter_graph is the input of the Sink buffer
+        //
+
+        AVFilterInOut *outputs = avfilter_inout_alloc();
+        outputs->name       = av_strdup("in");
+        outputs->filter_ctx = this->videoFilterSourceCtx;
+        outputs->pad_idx    = 0;
+        outputs->next       = NULL;
+
+        AVFilterInOut *inputs  = avfilter_inout_alloc();
+        inputs->name       = av_strdup("out");
+        inputs->filter_ctx = this->videoFilterSinkCtx;
+        inputs->pad_idx    = 0;
+        inputs->next       = NULL;
+
+        if (!outputs->name || !inputs->name) {
+            std::cerr << "Failed to parse allocate inout filter links" << std::endl;
+            exit(-1);
+        }
+
+        err = avfilter_graph_parse_ptr(this->videoFilterGraph,
+            params.video_filter.c_str(), &inputs, &outputs, NULL);
+        if (err < 0) {
+            std::cerr << "Failed to parse graph filter: " << averr(err) << std::endl;;
+            exit(-1) ;
+        }
+
+        // Filters that create HW frames ('hwupload', 'hwmap', ...) need
+        // AVBufferRef in their hw_device_ctx. Unfortunately, there is no
+        // simple API to do that for filters created by avfilter_graph_parse_ptr().
+        // The code below is inspired from ffmpeg_filter.c
+        if (this->hw_device_context) {
+            for (unsigned i=0; i< this->videoFilterGraph->nb_filters; i++) {
+                this->videoFilterGraph->filters[i]->hw_device_ctx =
+                    av_buffer_ref(this->hw_device_context);
+            }
+        }
+
+        err = avfilter_graph_config(this->videoFilterGraph, NULL);
+        if (err<0) {
+            std::cerr << "Failed to configure graph filter: " << averr(err) << std::endl;;
+            exit(-1) ;
+        }
+
+        avfilter_inout_free(&inputs);
+        avfilter_inout_free(&outputs);
+    };
+
+    configure_graph(-1, -1);
+
+#if LIBAVFILTER_VERSION_INT >= AV_VERSION_INT(9, 16, 100)
+    bool defaulted_bt709 = false;
+#if LIBAVFILTER_VERSION_INT >= AV_VERSION_INT(10, 6, 100)
+    // Negotiate explicit BT.709 colorspace and matching color range for
+    // software YUV output only along dimensions the user's filtergraph left
+    // unspecified, so swscale and the encoder agree without overriding -F.
+    const AVPixFmtDescriptor *dst_desc = av_pix_fmt_desc_get(dst_pix_fmt);
+    if (!this->hw_device_context && dst_desc &&
+        !(dst_desc->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_HWACCEL)) &&
+        dst_desc->nb_components >= 3)
+    {
+        const AVColorSpace probed_csp = av_buffersink_get_colorspace(this->videoFilterSinkCtx);
+        const AVColorRange probed_range = av_buffersink_get_color_range(this->videoFilterSinkCtx);
+        const int req_csp = (probed_csp == AVCOL_SPC_UNSPECIFIED) ?
+            static_cast<int>(AVCOL_SPC_BT709) : -1;
+        const int req_range = (probed_range == AVCOL_RANGE_UNSPECIFIED) ?
+            static_cast<int>(is_jpeg_yuv_pix_fmt(dst_pix_fmt) ?
+                AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG) : -1;
+        if (req_csp >= 0 || req_range >= 0) {
+            defaulted_bt709 = (req_csp == static_cast<int>(AVCOL_SPC_BT709));
+            configure_graph(req_csp, req_range);
         }
     }
-
-    err = avfilter_graph_config(this->videoFilterGraph, NULL);
-    if (err<0) {
-        std::cerr << "Failed to configure graph filter: " << averr(err) << std::endl;;
-        exit(-1) ;
-    }
+#endif
+#endif
 
     if (params.enable_ffmpeg_debug_output) {
         std::cerr << std::string(80,'#') << std::endl ;
@@ -469,11 +716,36 @@ void FrameWriter::init_video_filters(const AVCodec *codec)
     this->videoCodecCtx->time_base = filter_output->time_base;
     this->videoCodecCtx->framerate = AVRational{1,0};
     this->videoCodecCtx->sample_aspect_ratio = filter_output->sample_aspect_ratio;
+#if LIBAVFILTER_VERSION_INT >= AV_VERSION_INT(9, 16, 100)
+    const AVColorSpace negotiated_csp = av_buffersink_get_colorspace(this->videoFilterSinkCtx);
+    const AVColorRange negotiated_range = av_buffersink_get_color_range(this->videoFilterSinkCtx);
+    if (negotiated_csp != AVCOL_SPC_UNSPECIFIED) {
+        this->videoCodecCtx->colorspace = negotiated_csp;
+    }
+    if (negotiated_range != AVCOL_RANGE_UNSPECIFIED) {
+        this->videoCodecCtx->color_range = negotiated_range;
+    }
+    const ExplicitColorProperties filter_props = resolve_filter_color_properties(
+        this->videoFilterSinkCtx, this->videoFilterGraph->nb_filters);
+    if (filter_props.primaries_set) {
+        this->videoCodecCtx->color_primaries = filter_props.primaries;
+    }
+    if (filter_props.trc_set) {
+        this->videoCodecCtx->color_trc = filter_props.trc;
+    }
+    if (!this->hw_device_context && defaulted_bt709 &&
+        negotiated_csp == AVCOL_SPC_BT709 &&
+        !filter_props.primaries_set && !filter_props.trc_set &&
+        this->videoCodecCtx->color_primaries == AVCOL_PRI_UNSPECIFIED &&
+        this->videoCodecCtx->color_trc == AVCOL_TRC_UNSPECIFIED)
+    {
+        this->videoCodecCtx->color_primaries = AVCOL_PRI_BT709;
+        this->videoCodecCtx->color_trc = AVCOL_TRC_BT709;
+    }
+#endif
 
     this->hw_frame_context = av_buffersink_get_hw_frames_ctx(
         this->videoFilterSinkCtx);
-    avfilter_inout_free(&inputs);
-    avfilter_inout_free(&outputs);
 }
 
 void FrameWriter::init_video_stream()
@@ -890,6 +1162,8 @@ bool FrameWriter::add_frame(const uint8_t* pixels, int64_t usec, bool y_invert)
     frame->format = get_input_format();
     frame->width = params.width;
     frame->height = params.height;
+    frame->colorspace = AVCOL_SPC_RGB;
+    frame->color_range = AVCOL_RANGE_JPEG;
 
     return push_frame(frame, usec);
 }
