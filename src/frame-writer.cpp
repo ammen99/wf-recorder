@@ -12,6 +12,7 @@
 #include <gbm.h>
 
 #define HAVE_CH_LAYOUT (LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100))
+#define HAVE_FILTERGRAPH_SEGMENT (LIBAVFILTER_VERSION_INT >= AV_VERSION_INT(9, 1, 100))
 
 // The AVCodec format arrays were deprecated in favour of
 // avcodec_get_supported_config() in libavcodec 62 and removed in 63
@@ -279,6 +280,22 @@ static std::string transpose_from_transform(int32_t transform)
     return "";
 }
 
+#if HAVE_FILTERGRAPH_SEGMENT
+/* Same rule as avfilter_graph_parse_ptr(): exactly one open pad, either
+ * labelled `label`, or unlabelled on the only pad of the first/last filter. */
+static bool is_graph_endpoint(const AVFilterInOut *io, const char *label,
+    const AVFilterContext *edge, unsigned edge_pads)
+{
+    if (!io || io->next)
+        return false;
+
+    if (io->name)
+        return strcmp(io->name, label) == 0;
+
+    return io->filter_ctx == edge && edge_pads == 1;
+}
+#endif
+
 void FrameWriter::init_video_filters(const AVCodec *codec)
 {
     if (params.transform != 0) {
@@ -398,6 +415,62 @@ void FrameWriter::init_video_filters(const AVCodec *codec)
          exit(-1);
     }
 
+    std::cerr << "Using video filter: " << params.video_filter << std::endl;
+
+#if HAVE_FILTERGRAPH_SEGMENT
+    AVFilterGraphSegment *seg = NULL;
+    AVFilterInOut *inputs = NULL, *outputs = NULL;
+
+    err = avfilter_graph_segment_parse(this->videoFilterGraph,
+        params.video_filter.c_str(), 0, &seg);
+    if (err >= 0)
+        err = avfilter_graph_segment_create_filters(seg, 0);
+
+    // Since FFmpeg 8.0, 'hwupload' needs hw_device_ctx already at init time,
+    // so it must be set between filter creation and initialization.
+    if (err >= 0 && this->hw_device_context) {
+        for (unsigned i = 0; i < this->videoFilterGraph->nb_filters; i++) {
+            AVFilterContext *filter = this->videoFilterGraph->filters[i];
+            filter->hw_device_ctx = av_buffer_ref(this->hw_device_context);
+            if (!filter->hw_device_ctx) {
+                err = AVERROR(ENOMEM);
+                break;
+            }
+        }
+    }
+
+    // Applies options, initializes and links the parsed filters
+    if (err >= 0)
+        err = avfilter_graph_segment_apply(seg, 0, &inputs, &outputs);
+    if (err < 0) {
+        std::cerr << "Failed to parse graph filter: " << averr(err) << std::endl;
+        exit(-1);
+    }
+
+    AVFilterChain *last_chain = seg->chains[seg->nb_chains - 1];
+    AVFilterContext *first = seg->chains[0]->filters[0]->filter;
+    AVFilterContext *last = last_chain->filters[last_chain->nb_filters - 1]->filter;
+
+    if (!is_graph_endpoint(inputs, "in", first, first->nb_inputs) ||
+        !is_graph_endpoint(outputs, "out", last, last->nb_outputs))
+    {
+        std::cerr << "Video filter must have exactly one input and one output" << std::endl;
+        exit(-1);
+    }
+
+    err = avfilter_link(this->videoFilterSourceCtx, 0,
+        inputs->filter_ctx, inputs->pad_idx);
+    if (err >= 0) {
+        err = avfilter_link(outputs->filter_ctx, outputs->pad_idx,
+            this->videoFilterSinkCtx, 0);
+    }
+    if (err < 0) {
+        std::cerr << "Failed to link filter source/sink: " << averr(err) << std::endl;
+        exit(-1);
+    }
+
+    avfilter_graph_segment_free(&seg);
+#else
     // Create the connections to the filter graph
     //
     // The in/out swap is not a mistake:
@@ -427,8 +500,6 @@ void FrameWriter::init_video_filters(const AVCodec *codec)
         exit(-1);
     }
 
-    std::cerr << "Using video filter: " << params.video_filter << std::endl;
-
     err = avfilter_graph_parse_ptr(this->videoFilterGraph,
         params.video_filter.c_str(), &inputs, &outputs, NULL);
     if (err < 0) {
@@ -446,6 +517,7 @@ void FrameWriter::init_video_filters(const AVCodec *codec)
                 av_buffer_ref(this->hw_device_context);
         }
     }
+#endif
 
     err = avfilter_graph_config(this->videoFilterGraph, NULL);
     if (err<0) {
