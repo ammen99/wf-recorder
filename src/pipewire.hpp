@@ -4,6 +4,7 @@
 #include "audio.hpp"
 
 #include <pipewire/pipewire.h>
+#include <spa/utils/ringbuffer.h>
 
 class PipeWireReader : public AudioReader
 {
@@ -24,8 +25,12 @@ public:
     bool source_found = false;
     bool source_is_sink = false;
 
+    struct spa_ringbuffer ring;
+    uint8_t *ring_data = nullptr;
+    struct spa_source *audio_ready = nullptr;
+    int64_t bytes_received = 0;
+
     uint8_t *buf = nullptr;
-    size_t buf_size = 0;
 
     uint64_t time_base = 0;
 };

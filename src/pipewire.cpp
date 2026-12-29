@@ -1,7 +1,13 @@
 #include "pipewire.hpp"
 #include "frame-writer.hpp"
+#include <algorithm>
 #include <iostream>
 #include <spa/param/audio/format-utils.h>
+
+/* Interleaved stereo float */
+static constexpr int64_t AUDIO_STRIDE = 2 * sizeof(float);
+/* Must be a power of 2, about 10 seconds at 48 kHz */
+static constexpr uint32_t RING_SIZE = 1 << 22;
 
 PipeWireReader::~PipeWireReader()
 {
@@ -18,11 +24,14 @@ PipeWireReader::~PipeWireReader()
         spa_hook_remove(&core_listener);
         pw_core_disconnect(core);
     }
+    if (audio_ready)
+        pw_loop_destroy_source(pw_thread_loop_get_loop(thread_loop), audio_ready);
     if (context)
         pw_context_destroy(context);
     pw_thread_loop_destroy(thread_loop);
     pw_deinit();
 
+    delete []ring_data;
     delete []buf;
 }
 
@@ -57,7 +66,9 @@ static const struct pw_core_events core_events = {
 
 bool PipeWireReader::init()
 {
-    buf = new uint8_t[params.audio_frame_size * 4];
+    buf = new uint8_t[params.audio_frame_size];
+    ring_data = new uint8_t[RING_SIZE];
+    spa_ringbuffer_init(&ring);
 
     int argc = 0;
     pw_init(&argc, nullptr);
@@ -88,36 +99,68 @@ bool PipeWireReader::init()
     return true;
 }
 
+static bool write_ring(PipeWireReader *pr, const void *data, uint32_t size)
+{
+    uint32_t index;
+    int32_t filled = spa_ringbuffer_get_write_index(&pr->ring, &index);
+    if (filled + size > RING_SIZE)
+        return false;
+
+    spa_ringbuffer_write_data(&pr->ring, pr->ring_data, RING_SIZE, index % RING_SIZE, data, size);
+    spa_ringbuffer_write_update(&pr->ring, index + size);
+    pr->bytes_received += size;
+    return true;
+}
+
+/* Runs in the realtime thread, so that PipeWire doesn't skip us while the
+ * encoder or the muxer is busy */
 static void on_stream_process(void *data)
 {
+    static const uint8_t silence[1024 * AUDIO_STRIDE] = {};
     PipeWireReader *pr = static_cast<PipeWireReader*>(data);
 
     struct pw_buffer *b = pw_stream_dequeue_buffer(pr->stream);
-    if (!b) {
-        std::cerr << "pipewire: out of buffers: " << strerror(errno) << std::endl;
+    if (!b)
         return;
-    }
-
-    for (uint32_t i = 0; i < b->buffer->n_datas; ++i) {
-        struct spa_data *d = &b->buffer->datas[i];
-        memcpy(pr->buf + pr->buf_size, d->data, d->chunk->size);
-        pr->buf_size += d->chunk->size;
-        size_t offset = 0;
-        while (pr->buf_size - offset >= pr->params.audio_frame_size) {
-            frame_writer->add_audio(pr->buf + offset);
-            offset += pr->params.audio_frame_size;
-        }
-        if (offset) {
-            pr->buf_size -= offset;
-            if (pr->buf_size)
-                memmove(pr->buf, pr->buf + offset, pr->buf_size);
-        }
-    }
 
     if (!pr->time_base)
         pr->time_base = b->time;
 
+    /* The audio pts only count samples, so lost audio has to be replaced or
+     * everything after it plays too early */
+    const int64_t rate = pr->params.sample_rate;
+    int64_t elapsed = b->time - pr->time_base;
+    int64_t missing = elapsed * rate / SPA_NSEC_PER_SEC - pr->bytes_received / AUDIO_STRIDE;
+    if (missing > rate / 50) {
+        missing *= AUDIO_STRIDE;
+        while (missing > 0) {
+            uint32_t size = std::min<int64_t>(missing, sizeof(silence));
+            if (!write_ring(pr, silence, size))
+                break;
+            missing -= size;
+        }
+    }
+
+    for (uint32_t i = 0; i < b->buffer->n_datas; ++i) {
+        struct spa_data *d = &b->buffer->datas[i];
+        write_ring(pr, d->data, d->chunk->size);
+    }
+
     pw_stream_queue_buffer(pr->stream, b);
+    pw_loop_signal_event(pw_thread_loop_get_loop(pr->thread_loop), pr->audio_ready);
+}
+
+static void on_audio_ready(void *data, uint64_t)
+{
+    PipeWireReader *pr = static_cast<PipeWireReader*>(data);
+    const uint32_t size = pr->params.audio_frame_size;
+
+    uint32_t index;
+    while (spa_ringbuffer_get_read_index(&pr->ring, &index) >= (int32_t)size) {
+        spa_ringbuffer_read_data(&pr->ring, pr->ring_data, RING_SIZE, index % RING_SIZE, pr->buf, size);
+        spa_ringbuffer_read_update(&pr->ring, index + size);
+        frame_writer->add_audio(pr->buf);
+    }
 }
 
 static const struct pw_stream_events stream_events = {
@@ -188,6 +231,8 @@ void PipeWireReader::start()
         }
     }
 
+    audio_ready = pw_loop_add_event(pw_thread_loop_get_loop(thread_loop), on_audio_ready, this);
+
     stream = pw_stream_new(core, "wf-recorder", props);
     pw_stream_add_listener(stream, &stream_listener, &stream_events, this);
 
@@ -205,7 +250,8 @@ void PipeWireReader::start()
                       PW_ID_ANY,
                       static_cast<enum pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT |
                                                         PW_STREAM_FLAG_DONT_RECONNECT |
-                                                        PW_STREAM_FLAG_MAP_BUFFERS),
+                                                        PW_STREAM_FLAG_MAP_BUFFERS |
+                                                        PW_STREAM_FLAG_RT_PROCESS),
                       &audio_param, 1);
 
     pw_thread_loop_unlock(thread_loop);
