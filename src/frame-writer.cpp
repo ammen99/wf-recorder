@@ -738,43 +738,6 @@ FrameWriter::FrameWriter(const FrameWriterParams& _params) :
     }
 
     init_codecs();
-
-    video_in_frame = av_frame_alloc();
-    video_filtered_frame = av_frame_alloc();
-    video_pkt = av_packet_alloc();
-    if (!video_in_frame || !video_filtered_frame || !video_pkt)
-    {
-        std::cerr << "Failed to allocate reusable video frame/packet buffers" << std::endl;
-        std::exit(-1);
-    }
-
-#ifdef HAVE_AUDIO
-    if (params.enable_audio)
-    {
-        audio_in_frame = av_frame_alloc();
-        audio_out_frame = av_frame_alloc();
-        audio_pkt = av_packet_alloc();
-        if (!audio_in_frame || !audio_out_frame || !audio_pkt)
-        {
-            std::cerr << "Failed to allocate reusable audio frame/packet buffers" << std::endl;
-            std::exit(-1);
-        }
-
-        audio_in_frame->sample_rate = params.sample_rate;
-        audio_in_frame->format = AV_SAMPLE_FMT_FLT;
-#if HAVE_CH_LAYOUT
-        audio_in_frame->ch_layout = (AVChannelLayout) AV_CHANNEL_LAYOUT_STEREO;
-#else
-        audio_in_frame->channel_layout = AV_CH_LAYOUT_STEREO;
-#endif
-        audio_in_frame->nb_samples = audioCodecCtx->frame_size;
-        if (audioCodecCtx->frame_size > 0 && av_frame_get_buffer(audio_in_frame, 0) < 0)
-        {
-            std::cerr << "Failed to allocate audio input buffer" << std::endl;
-            std::exit(-1);
-        }
-    }
-#endif
 }
 
 void FrameWriter::encode(AVCodecContext *enc_ctx, AVFrame *frame, AVPacket *pkt)
@@ -808,39 +771,56 @@ bool FrameWriter::push_frame(AVFrame *frame, int64_t usec)
 {
     frame->pts = usec; // We use time_base = 1/US_RATE
 
-    // Push the RGB frame into the filtergraph
+    // Push the RGB frame into the filtergraph */
     int err = av_buffersrc_add_frame_flags(videoFilterSourceCtx, frame, 0);
-    av_frame_unref(frame);
     if (err < 0) {
         std::cerr << "Error while feeding the filtergraph!" << std::endl;
+        av_frame_free(&frame);
         return false;
     }
 
     // Pull filtered frames from the filtergraph
     while (true) {
-        av_frame_unref(video_filtered_frame);
-        err = av_buffersink_get_frame(videoFilterSinkCtx, video_filtered_frame);
+        AVFrame *filtered_frame = av_frame_alloc();
+
+        if (!filtered_frame) {
+            std::cerr << "Error av_frame_alloc" << std::endl;
+            av_frame_free(&frame);
+            return false;
+        }
+
+        err = av_buffersink_get_frame(videoFilterSinkCtx, filtered_frame);
         if (err == AVERROR(EAGAIN)) {
             // Not an error. No frame available.
             // Try again later.
+            av_frame_free(&filtered_frame);
             break;
         } else if (err == AVERROR_EOF) {
             // There will be no more output frames on this sink.
             // That could happen if a filter like 'trim' is used to
             // stop after a given time.
+            av_frame_free(&filtered_frame);
+            av_frame_free(&frame);
             return false;
         } else if (err < 0) {
+            av_frame_free(&filtered_frame);
+            av_frame_free(&frame);
             return false;
         }
 
-        video_filtered_frame->pict_type = AV_PICTURE_TYPE_NONE;
+        filtered_frame->pict_type = AV_PICTURE_TYPE_NONE;
 
         // So we have a frame. Encode it!
-        av_packet_unref(video_pkt);
-        encode(videoCodecCtx, video_filtered_frame, video_pkt);
-        av_frame_unref(video_filtered_frame);
+        AVPacket *pkt = av_packet_alloc();
+        pkt->data = NULL;
+        pkt->size = 0;
+
+        encode(videoCodecCtx, filtered_frame, pkt);
+        av_frame_free(&filtered_frame);
+        av_packet_free(&pkt);
     }
 
+    av_frame_free(&frame);
     return true;
 }
 
@@ -855,14 +835,19 @@ bool FrameWriter::add_frame(const uint8_t* pixels, int64_t usec, bool y_invert)
         stride[0] *= -1;
     }
 
-    av_frame_unref(video_in_frame);
-    video_in_frame->data[0] = (uint8_t*)formatted_pixels;
-    video_in_frame->linesize[0] = stride[0];
-    video_in_frame->format = get_input_format();
-    video_in_frame->width = params.width;
-    video_in_frame->height = params.height;
+    auto frame = av_frame_alloc();
+    if (!frame) {
+        std::cerr << "Failed to allocate frame!" << std::endl;
+        return false;
+    }
 
-    return push_frame(video_in_frame, usec);
+    frame->data[0] = (uint8_t*)formatted_pixels;
+    frame->linesize[0] = stride[0];
+    frame->format = get_input_format();
+    frame->width = params.width;
+    frame->height = params.height;
+
+    return push_frame(frame, usec);
 }
 
 bool FrameWriter::add_frame(struct gbm_bo *bo, int64_t usec, bool y_invert)
@@ -873,12 +858,18 @@ bool FrameWriter::add_frame(struct gbm_bo *bo, int64_t usec, bool y_invert)
         return false;
     }
 
-    av_frame_unref(video_in_frame);
+    auto frame = av_frame_alloc();
+    if (!frame)
+    {
+        std::cerr << "Failed to allocate frame!" << std::endl;
+        return false;
+    }
 
     if (mapped_frames.find(bo) == mapped_frames.end()) {
         auto vaapi_frame = av_frame_alloc();
         if (!vaapi_frame) {
             std::cerr << "Failed to allocate frame!" << std::endl;
+            av_frame_free(&frame);
             return false;
         }
 
@@ -896,23 +887,24 @@ bool FrameWriter::add_frame(struct gbm_bo *bo, int64_t usec, bool y_invert)
             desc->layers[0].planes[i].offset = gbm_bo_get_offset(bo, i);
         }
 
-        video_in_frame->width = gbm_bo_get_width(bo);
-        video_in_frame->height = gbm_bo_get_height(bo);
-        video_in_frame->format = AV_PIX_FMT_DRM_PRIME;
-        video_in_frame->data[0] = reinterpret_cast<uint8_t*>(desc);
-        video_in_frame->buf[0] = av_buffer_create(video_in_frame->data[0], sizeof(*desc),
+        frame->width = gbm_bo_get_width(bo);
+        frame->height = gbm_bo_get_height(bo);
+        frame->format = AV_PIX_FMT_DRM_PRIME;
+        frame->data[0] = reinterpret_cast<uint8_t*>(desc);
+        frame->buf[0] = av_buffer_create(frame->data[0], sizeof(*desc),
             [](void *, uint8_t *data) {
                 av_free(data);
-        }, video_in_frame, 0);
+        }, frame, 0);
 
         vaapi_frame->format = AV_PIX_FMT_VAAPI;
         vaapi_frame->hw_frames_ctx = av_buffer_ref(this->hw_frame_context_in);
 
-        int ret = av_hwframe_map(vaapi_frame, video_in_frame, AV_HWFRAME_MAP_READ);
-        av_frame_unref(video_in_frame);
+        int ret = av_hwframe_map(vaapi_frame, frame, AV_HWFRAME_MAP_READ);
+        av_frame_unref(frame);
         if (ret < 0)
         {
             av_frame_free(&vaapi_frame);
+            av_frame_free(&frame);
             std::cerr << "Failed to map vaapi frame " << averr(ret) << std::endl;
             return false;
         }
@@ -920,8 +912,8 @@ bool FrameWriter::add_frame(struct gbm_bo *bo, int64_t usec, bool y_invert)
         mapped_frames[bo] = vaapi_frame;
     }
 
-    av_frame_ref(video_in_frame, mapped_frames[bo]);
-    return push_frame(video_in_frame, usec);
+    av_frame_ref(frame, mapped_frames[bo]);
+    return push_frame(frame, usec);
 }
 
 #ifdef HAVE_AUDIO
@@ -945,8 +937,12 @@ static int64_t conv_audio_pts(SwrContext *ctx, int64_t in, int sample_rate)
 
 void FrameWriter::send_audio_pkt(AVFrame *frame)
 {
-    av_packet_unref(audio_pkt);
-    encode(audioCodecCtx, frame, audio_pkt);
+    AVPacket *pkt = av_packet_alloc();
+    pkt->data = NULL;
+    pkt->size = 0;
+
+    encode(audioCodecCtx, frame, pkt);
+    av_packet_free(&pkt);
 }
 
 size_t FrameWriter::get_audio_buffer_size()
@@ -956,32 +952,37 @@ size_t FrameWriter::get_audio_buffer_size()
 
 void FrameWriter::add_audio(const void* buffer)
 {
-    size_t audio_size = get_audio_buffer_size();
-    if (audio_size > 0)
-        memcpy(audio_in_frame->data[0], buffer, audio_size);
-
-    if (!av_frame_is_writable(audio_out_frame))
-    {
-        av_frame_unref(audio_out_frame);
-        audio_out_frame->format      = audioCodecCtx->sample_fmt;
-        audio_out_frame->sample_rate = audioCodecCtx->sample_rate;
+    AVFrame *inputf = av_frame_alloc();
+    inputf->sample_rate    = params.sample_rate;
+    inputf->format         = AV_SAMPLE_FMT_FLT;
 #if HAVE_CH_LAYOUT
-        av_channel_layout_copy(&audio_out_frame->ch_layout, &audioCodecCtx->ch_layout);
+    inputf->ch_layout = (AVChannelLayout) AV_CHANNEL_LAYOUT_STEREO;
 #else
-        audio_out_frame->channel_layout = audioCodecCtx->channel_layout;
+    inputf->channel_layout = AV_CH_LAYOUT_STEREO;
 #endif
-        audio_out_frame->nb_samples  = audioCodecCtx->frame_size;
-        av_frame_get_buffer(audio_out_frame, 0);
-    }
-    else
-    {
-        audio_out_frame->nb_samples  = audioCodecCtx->frame_size;
-    }
+    inputf->nb_samples     = audioCodecCtx->frame_size;
 
-    audio_out_frame->pts = conv_audio_pts(swrCtx, INT64_MIN, params.sample_rate);
-    swr_convert_frame(swrCtx, audio_out_frame, audio_in_frame);
+    av_frame_get_buffer(inputf, 0);
+    memcpy(inputf->data[0], buffer, get_audio_buffer_size());
 
-    send_audio_pkt(audio_out_frame);
+    AVFrame *outputf = av_frame_alloc();
+    outputf->format         = audioCodecCtx->sample_fmt;
+    outputf->sample_rate    = audioCodecCtx->sample_rate;
+#if HAVE_CH_LAYOUT
+    av_channel_layout_copy(&outputf->ch_layout, &audioCodecCtx->ch_layout);
+#else
+    outputf->channel_layout = audioCodecCtx->channel_layout;
+#endif
+    outputf->nb_samples     = audioCodecCtx->frame_size;
+    av_frame_get_buffer(outputf, 0);
+
+    outputf->pts = conv_audio_pts(swrCtx, INT64_MIN, params.sample_rate);
+    swr_convert_frame(swrCtx, outputf, inputf);
+
+    send_audio_pkt(outputf);
+
+    av_frame_free(&inputf);
+    av_frame_free(&outputf);
 }
 #endif
 
@@ -1024,13 +1025,13 @@ void FrameWriter::finish_frame(AVCodecContext *enc_ctx, AVPacket& pkt)
 FrameWriter::~FrameWriter()
 {
     // Writing the delayed frames:
-    av_packet_unref(video_pkt);
-    encode(videoCodecCtx, NULL, video_pkt);
+    AVPacket *pkt = av_packet_alloc();
+
+    encode(videoCodecCtx, NULL, pkt);
 #ifdef HAVE_AUDIO
     if (params.enable_audio)
     {
-        av_packet_unref(audio_pkt);
-        encode(audioCodecCtx, NULL, audio_pkt);
+        encode(audioCodecCtx, NULL, pkt);
     }
 #endif
     // Writing the end of the file.
@@ -1045,19 +1046,14 @@ FrameWriter::~FrameWriter()
         av_frame_free(&frame);
     mapped_frames.clear();
 
-    av_frame_free(&video_in_frame);
-    av_frame_free(&video_filtered_frame);
-    av_packet_free(&video_pkt);
     avfilter_graph_free(&videoFilterGraph);
     avcodec_free_context(&videoCodecCtx);
 #ifdef HAVE_AUDIO
-    av_frame_free(&audio_in_frame);
-    av_frame_free(&audio_out_frame);
-    av_packet_free(&audio_pkt);
     swr_free(&swrCtx);
     if (params.enable_audio)
         avcodec_free_context(&audioCodecCtx);
 #endif
+    av_packet_free(&pkt);
     av_buffer_unref(&hw_frame_context_in);
     av_buffer_unref(&hw_device_context);
     avformat_free_context(fmtCtx);

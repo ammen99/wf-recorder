@@ -102,10 +102,6 @@ class FrameWriter
 
     std::map<struct gbm_bo*, AVFrame*> mapped_frames;
 
-    AVFrame *video_in_frame = NULL;
-    AVFrame *video_filtered_frame = NULL;
-    AVPacket *video_pkt = NULL;
-
     AVPixelFormat lookup_pixel_format(std::string pix_fmt);
     AVPixelFormat handle_buffersink_pix_fmt(const AVCodec *codec);
     AVPixelFormat get_input_format();
@@ -120,9 +116,6 @@ class FrameWriter
     SwrContext *swrCtx = NULL;
     AVStream *audioStream = NULL;
     AVCodecContext *audioCodecCtx = NULL;
-    AVFrame *audio_in_frame = NULL;
-    AVFrame *audio_out_frame = NULL;
-    AVPacket *audio_pkt = NULL;
     void init_swr();
     void init_audio_stream();
     void send_audio_pkt(AVFrame *frame);
