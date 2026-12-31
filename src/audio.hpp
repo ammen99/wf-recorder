@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "config.h"
 #include <string>
+#include <vector>
 
 struct AudioReaderParams
 {
@@ -24,6 +25,8 @@ public:
     virtual void start() = 0;
     AudioReaderParams params;
     static AudioReader *create(AudioReaderParams params);
+    /* Names of the backends compiled into this binary */
+    static std::vector<std::string> available_backends();
     virtual uint64_t get_time_base() const { return 0; }
 };
 

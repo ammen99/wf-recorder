@@ -1,5 +1,6 @@
 #define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 199309L
+#include <algorithm>
 #include <iostream>
 #include <optional>
 
@@ -1260,6 +1261,22 @@ int main(int argc, char *argv[])
         }
     }
 
+#ifdef HAVE_AUDIO
+    if (params.enable_audio)
+    {
+        const auto backends = AudioReader::available_backends();
+        if (std::find(backends.begin(), backends.end(), audioParams.audio_backend) == backends.end())
+        {
+            std::cerr << "Audio backend \"" << audioParams.audio_backend
+                << "\" is not available in this build. Available backends:";
+            for (const auto& backend : backends)
+                std::cerr << " " << backend;
+            std::cerr << std::endl;
+            return EXIT_FAILURE;
+        }
+    }
+#endif
+
     if (!force_overwrite && !user_specified_overwrite(params.file))
     {
         return EXIT_FAILURE;
@@ -1383,13 +1400,12 @@ int main(int argc, char *argv[])
                 "inside the output\n");
             selected_region = capture_region{};
         }
-    } else
-    {
-        selected_region = capture_region{chosen_output->x, chosen_output->y,
-            chosen_output->width, chosen_output->height};
     }
 
-    fprintf(stderr, "selected region %d,%d %dx%d\n", selected_region.x, selected_region.y, selected_region.width, selected_region.height);
+    const capture_region shown = selected_region.is_selected() ? selected_region :
+        capture_region{chosen_output->x, chosen_output->y,
+            chosen_output->width, chosen_output->height};
+    fprintf(stderr, "selected region %d,%d %dx%d\n", shown.x, shown.y, shown.width, shown.height);
 
     bool spawned_thread = false;
     std::thread writer_thread;
