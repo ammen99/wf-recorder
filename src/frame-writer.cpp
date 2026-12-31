@@ -824,6 +824,7 @@ bool FrameWriter::push_frame(AVFrame *frame, int64_t usec)
     int err = av_buffersrc_add_frame_flags(videoFilterSourceCtx, frame, 0);
     if (err < 0) {
         std::cerr << "Error while feeding the filtergraph!" << std::endl;
+        av_frame_free(&frame);
         return false;
     }
 
@@ -833,6 +834,7 @@ bool FrameWriter::push_frame(AVFrame *frame, int64_t usec)
 
         if (!filtered_frame) {
             std::cerr << "Error av_frame_alloc" << std::endl;
+            av_frame_free(&frame);
             return false;
         }
 
@@ -846,9 +848,12 @@ bool FrameWriter::push_frame(AVFrame *frame, int64_t usec)
             // There will be no more output frames on this sink.
             // That could happen if a filter like 'trim' is used to
             // stop after a given time.
+            av_frame_free(&filtered_frame);
+            av_frame_free(&frame);
             return false;
         } else if (err < 0) {
             av_frame_free(&filtered_frame);
+            av_frame_free(&frame);
             return false;
         }
 
@@ -913,6 +918,7 @@ bool FrameWriter::add_frame(struct gbm_bo *bo, int64_t usec, bool y_invert)
         auto vaapi_frame = av_frame_alloc();
         if (!vaapi_frame) {
             std::cerr << "Failed to allocate frame!" << std::endl;
+            av_frame_free(&frame);
             return false;
         }
 
@@ -946,6 +952,8 @@ bool FrameWriter::add_frame(struct gbm_bo *bo, int64_t usec, bool y_invert)
         av_frame_unref(frame);
         if (ret < 0)
         {
+            av_frame_free(&vaapi_frame);
+            av_frame_free(&frame);
             std::cerr << "Failed to map vaapi frame " << averr(ret) << std::endl;
             return false;
         }
@@ -1083,12 +1091,19 @@ FrameWriter::~FrameWriter()
         avio_closep(&fmtCtx->pb);
 
     // Freeing all the allocated memory:
+    for (auto& [bo, frame] : mapped_frames)
+        av_frame_free(&frame);
+    mapped_frames.clear();
+
+    avfilter_graph_free(&videoFilterGraph);
     avcodec_free_context(&videoCodecCtx);
 #ifdef HAVE_AUDIO
+    swr_free(&swrCtx);
     if (params.enable_audio)
         avcodec_free_context(&audioCodecCtx);
 #endif
     av_packet_free(&pkt);
-    // TODO: free all the hw accel
+    av_buffer_unref(&hw_frame_context_in);
+    av_buffer_unref(&hw_device_context);
     avformat_free_context(fmtCtx);
 }

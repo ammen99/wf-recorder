@@ -113,9 +113,9 @@ class FrameWriter
     void encode(AVCodecContext *enc_ctx, AVFrame *frame, AVPacket *pkt);
 
 #ifdef HAVE_AUDIO
-    SwrContext *swrCtx;
-    AVStream *audioStream;
-    AVCodecContext *audioCodecCtx;
+    SwrContext *swrCtx = NULL;
+    AVStream *audioStream = NULL;
+    AVCodecContext *audioCodecCtx = NULL;
     void init_swr();
     void init_audio_stream();
     void send_audio_pkt(AVFrame *frame);
